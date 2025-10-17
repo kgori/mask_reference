@@ -1,6 +1,7 @@
 import bisect
 
-class Interval():
+
+class Interval:
     def __init__(self, lower, upper):
         self.lower = lower
         self.upper = upper
@@ -9,7 +10,7 @@ class Interval():
         return self.lower <= item <= self.upper
 
     def __repr__(self):
-        return 'Interval({}, {})'.format(self.lower, self.upper)
+        return "Interval({}, {})".format(self.lower, self.upper)
 
     def __lt__(self, other):
         return (self.lower, self.upper) < (other.lower, other.upper)
@@ -25,7 +26,7 @@ class Interval():
 
     def merge(self, other):
         if not self.intersects(other):
-            raise ValueError('Intervals do not intersect')
+            raise ValueError("Intervals do not intersect")
         return Interval(min(self.lower, other.lower), max(self.upper, other.upper))
 
     def absorb(self, other):
@@ -35,7 +36,8 @@ class Interval():
             return True
         return False
 
-class IntervalList():
+
+class IntervalList:
     def __init__(self):
         self.intervals = []
 
@@ -65,7 +67,7 @@ class IntervalList():
         return self.intervals
 
     def __repr__(self):
-        return 'IntervalList({})'.format(self.intervals)
+        return "IntervalList({})".format(self.intervals)
 
     def __iter__(self):
         return iter(self.intervals)
