@@ -1,14 +1,196 @@
 import rich_click as click
 from rich import print
+import spdlog
 
-def impl(reference):
-    print(f"Masking reference genome: [red]{reference}")
-
-@click.command(help="Mask mitochondrial sequence from reference genome", no_args_is_help=True)
-@click.option("-r", "--reference", required=True, type=click.Path(exists=True), help="Input reference genome in FASTA format")
-def main(reference):
-    impl(reference)
+trans = str.maketrans('ACGTNacgtn', 'TGCANtgcan')
 
 
+def reverse_complement(seq):
+    return seq.translate(trans)[::-1]
+
+def char_generator(sequence: str):
+    for char in sequence:
+        yield char
+
+def kmer_generator(sequence: str, kmer_size: int):
+    if len(sequence) < kmer_size:
+        return
+    
+    from collections import deque
+    kmer = deque()
+    kmers = []
+
+    chars = char_generator(sequence)
+    while len(kmer) < kmer_size:
+        kmer.append(next(chars))
+        
+    for char in char_generator(sequence):
+        kmerstring = ''.join(kmer).upper()
+        if not 'N' in kmerstring:
+            yield kmerstring
+        kmer.popleft()
+        kmer.append(char)
+        if len(kmer) > kmer_size:
+            raise ValueError(f"Too big!: {kmer}")
+
+def format_sequence(seq, line_length=60):
+    return '\n'.join(seq[i:i+line_length] for i in range(0, len(seq), line_length))
+
+
+@click.group()
+def cli():
+    pass
+    
+@cli.command(help="Chops mitochondrial sequence into kmers, and writes them as plain text into an output file", no_args_is_help=True)
+@click.option("-r", "--reference", required=True, type=click.Path(exists=True),
+    help="Input reference genome in FASTA format")
+@click.option("-m", "--mitochondrion", required=True, type=str,
+    help="Mitochondrial sequence name in the reference genome")
+@click.option("-o", "--output", required=True, type=click.Path(),
+    help="Output file for kmers")
+@click.option("-k", "--kmer-size", default=23, type=int,
+    help="Kmer size to use for masking", show_default=True)
+def chop(reference, mitochondrion, output, kmer_size):
+    import pysam
+    fasta = pysam.FastaFile(reference)
+    if not mitochondrion in fasta.references:
+        raise ValueError(f"Mitochondrial sequence '{mitochondrion}' not found in reference")
+
+    mito_seq = fasta.fetch(mitochondrion)
+    kmers = kmer_generator(mito_seq, kmer_size)
+    with open(output, 'w') as outfile:
+        seen = set()
+        for kmer in kmers:
+            kmer = min(kmer, reverse_complement(kmer))
+            if not kmer in seen:
+                outfile.write(f'{kmer}\n')
+                seen.add(kmer)
+
+                
+@cli.command(help="Search an indexed reference genome for kmers from a text file",
+    no_args_is_help=True)
+@click.option("-i", "--index-file", required=True, type=click.Path(exists=True),
+    help="Input index file")
+@click.option("-q", "--query-file", required=True, type=click.Path(exists=True),
+    help="Input query file")
+@click.option("-o", "--output-file", required=True, type=click.Path(),
+    help="Output file for search results")
+def search(index_file, query_file, output_file):
+    import subprocess
+    logger = spdlog.SinkLogger("cli", [spdlog.stderr_sink_mt()])
+    logger.set_pattern("[%Y-%m-%d %H:%M:%S] [%^%l%$] %v")
+
+    cmd = ['outsider_search', '-i', index_file, '-q', query_file, '-r']
+    with open(output_file, 'w') as outfile:
+        subprocess.run(cmd, stdout=outfile, stderr=None, check=True)
+
+    logger.info(f"Search complete. Results written to \033[1;35m{output_file}\033[0m")
+
+    
+@cli.command(help="Mask a reference genome using kmer search results",
+    no_args_is_help=True)
+@click.option("-r", "--reference", required=True, type=click.Path(exists=True),
+    help="Input reference genome in FASTA format")
+@click.option("-s", "--search-results", required=True, type=click.Path(exists=True),
+    help="Input search results file")
+def mask(reference, search_results):
+    from interval import Interval, IntervalList
+    from collections import defaultdict
+    from itertools import groupby
+    import pysam
+    logger = spdlog.SinkLogger("cli", [spdlog.stderr_sink_mt()])
+    logger.set_pattern("[%Y-%m-%d %H:%M:%S] [%^%l%$] %v")
+    logger.set_level(spdlog.LogLevel.DEBUG)
+    lists = defaultdict(IntervalList)
+
+    logger.info(f"Masking reference genome \033[1;35m{reference}\033[0m using search results from \033[1;35m{search_results}\033[0m")
+    logger.info(f"Masked reference will be written to \033[1;32m{reference}.masked.fa\033[0m")
+
+    logger.debug("Reading search results and building interval lists")
+    # Compress intervals from search results
+    with open(search_results) as fl:
+        fl.readline()
+        for line in fl:
+            line = line.strip()
+            query, orientation, refname, refstart, refend = line.split('\t')
+            start = int(refstart)
+            end = int(refend)
+            lists[refname].add(Interval(start, end))
+
+    with open(reference) as infile:
+        with open(reference + '.masked.fa', 'w') as outfile:
+            groups = groupby(infile, key=lambda line: line.strip().startswith('>'))
+            for is_header, group in groups:
+                if is_header:
+                    header = next(group).strip()[1:]
+                    logger.debug("Processing sequence {}".format(header))
+                    header_key = header.split()[0]
+                else:
+                    sequence = ''.join(line.strip() for line in group)
+                    
+                    if header_key in lists:
+                        intervals = lists[header_key].intervals
+                        masked_seq = []
+                        lastpos = 0
+                        for interval in intervals:
+                            masked_seq.append(sequence[lastpos:interval.lower - 1])
+                            masked_seq.append('N' * len(interval))
+                            lastpos = interval.upper
+                        masked_seq.append(sequence[lastpos:])
+                        final_sequence = ''.join(masked_seq)
+                    else:
+                        final_sequence = sequence
+                    outfile.write(f'>{header}\n')
+                    outfile.write(format_sequence(final_sequence) + '\n')
+    pysam.faidx(reference + '.masked.fa')
+    
+    
+
+@cli.command(help="Verification routine", no_args_is_help=True)
+@click.option("-r", "--reference", required=True, type=click.Path(exists=True),
+    help="Input reference genome in FASTA format")
+@click.option("-s", "--search-results", required=True, type=click.Path(exists=True),
+    help="Input search results file")
+def verify(reference, search_results):
+    import pysam
+    logger = spdlog.SinkLogger("cli", [spdlog.stderr_sink_mt()])
+    logger.set_pattern("[%Y-%m-%d %H:%M:%S] [%^%l%$] %v")
+    with open(search_results) as fl:
+        fl.readline()
+        for line in fl:
+            line = line.strip()
+            query, orientation, refname, refstart, refend = line.split('\t')
+            start = int(refstart)
+            end = int(refend)
+            fasta = pysam.FastaFile(reference)
+            seq = fasta.fetch(refname, start - 1, end)
+            if orientation == 'F':
+                kmer = seq.upper()
+            else:
+                kmer = reverse_complement(seq).upper()
+            if not kmer == query:
+                logger.error(f"Verification failed for {refname}:{start}-{end} ({orientation}) fetched kmer '{kmer}' does not match query '{query}'")
+    logger.info("Verification complete. All kmers verified successfully.")
+
+    
+@cli.command(help="Index a reference genome for kmer searching",
+    no_args_is_help=True)
+@click.option("-r", "--reference", required=True, type=click.Path(exists=True),
+    help="Input reference genome in FASTA format")
+@click.option("-i", "--index-file", required=True, type=click.Path(), 
+    help="Output index file")
+def index(reference, index_file):
+    import subprocess
+    logger = spdlog.SinkLogger("cli", [spdlog.stderr_sink_mt()])
+    logger.set_pattern("[%Y-%m-%d %H:%M:%S] [%^%l%$] %v")
+
+    logger.info(f"Indexing reference genome \033[1;35m{reference}\033[0m into index file \033[1;32m{index_file}\033[0m")
+    cmd = ['outsider_index', '-o', index_file, reference]
+    subprocess.run(cmd, stdout=None, stderr=None, check=True)
+    logger.info(f"Indexing complete. Index written to \033[1;35m{index_file}\033[0m")
+    
+def main():
+    cli()
+                
 if __name__ == "__main__":
     main()
