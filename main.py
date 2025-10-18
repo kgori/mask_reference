@@ -267,6 +267,50 @@ def index(reference, index_file):
     logger.info(f"Indexing complete. Index written to \033[1;35m{index_file}\033[0m")
 
 
+@cli.command(help="Removes a sequence from a fasta file",
+    no_args_is_help=True)
+@click.option("-f", "--fasta",
+    required=True, type=click.Path(exists=True),
+    help="Input FASTA file")
+@click.option("-s", "--sequence-name",
+    required=True, type=str,
+    help="Name of the sequence to remove")
+@click.option("-o", "--output",
+    required=True, type=click.Path(),
+    help="Output file")
+@click.option("--index", is_flag=True,
+    help="Create a fai index for the output FASTA")
+def remove(fasta, sequence_name, output, index):
+    from itertools import groupby
+    import pysam
+    logger = spdlog.SinkLogger("cli", [spdlog.stderr_sink_mt()])
+    logger.set_pattern("[%Y-%m-%d %H:%M:%S] [%^l%$] %v")
+    logger.info(f"Removing sequence '{sequence_name}' from FASTA '{fasta}' and writing to '{output}'")
+
+    found = False
+    with open(fasta) as infile:
+        with open(output, "w") as outfile:
+            groups = groupby(infile, key=lambda line: line.strip().startswith(">"))
+            for is_header, group in groups:
+                if is_header:
+                    header = next(group).strip()[1:]
+                    header_key = header.split()[0]
+                else:
+                    sequence = "".join(line.strip() for line in group)
+
+                    matches = header_key == sequence_name or header == sequence_name
+                    if matches:
+                        found = True
+                    else:
+                        outfile.write(f">{header}\n")
+                        outfile.write(format_sequence(sequence) + "\n")
+
+    if not found:
+        logger.warning(f"Sequence '{sequence_name}' not found in FASTA '{fasta}'")
+
+    if index:
+        pysam.faidx(output)
+
 def main():
     cli()
 
